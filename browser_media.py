@@ -23,6 +23,7 @@ import time
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
 import requests
+from post_metadata import jpeg_exif, original_post_metadata, read_post_metadata, write_post_metadata
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
@@ -178,16 +179,41 @@ def _fetch(url, jar, dest, referer="https://www.instagram.com/"):
     return len(r.content)
 
 
+def _post_metadata(driver, link):
+    code = urlparse(link).path.rstrip("/").split("/")[-1]
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        dates = driver.execute_script("""
+            const code = arguments[0];
+            const times = Array.from(document.querySelectorAll('time[datetime]'));
+            const matched = times.filter(t => {
+                const parts = t.closest('a')?.pathname.split('/').filter(Boolean);
+                return parts?.at(-1) === code && ['p', 'reel', 'tv'].includes(parts.at(-2));
+            });
+            if (matched.length) return matched.map(t => t.dateTime);
+            const article = document.querySelector('article');
+            if (article) return Array.from(article.querySelectorAll('time[datetime]')).map(t => t.dateTime);
+            return times.map(t => t.dateTime);
+        """, code) or []
+        if len(set(dates)) == 1:
+            return original_post_metadata(link, dates[0])
+        time.sleep(.5)
+    return None
+
+
 def download_video(driver, jar, link, out_dir):
     """Download one reel as a muxed mp4. Returns (status, path_or_None)."""
     code = link.rstrip("/").split("/")[-1]
     final = os.path.join(out_dir, "%s.mp4" % code)
-    if os.path.exists(final):
+    if os.path.exists(final) and read_post_metadata(final):
         return "skip", final
     urls = track_urls(driver, link)
     if not urls:
         return "no-media", None
-    tmpdir = tempfile.mkdtemp(prefix="igtrack-")
+    metadata = _post_metadata(driver, link)
+    if not metadata:
+        return "no-post-date", None
+    tmpdir = tempfile.mkdtemp(prefix="igtrack-", dir=out_dir)
     try:
         best = {}
         for i, url in enumerate(urls):
@@ -207,7 +233,11 @@ def download_video(driver, jar, link, out_dir):
             args += ["-i", best["audio"][0], "-c", "copy", "-shortest"]
         else:
             args += ["-c", "copy"]
-        subprocess.run(args + ["-y", final], check=True)
+        pending = os.path.join(tmpdir, "dated.mp4")
+        subprocess.run(args + ["-metadata", f"creation_time={metadata['original_post_date']}",
+                               "-movflags", "+faststart", "-y", pending], check=True)
+        os.replace(pending, final)
+        write_post_metadata(final, metadata)
         return "ok", final
     finally:
         for name in os.listdir(tmpdir):
@@ -227,15 +257,22 @@ def download_images(driver, jar, link, out_dir):
     urls = image_urls_for_post(driver, link)
     if not urls:
         return "no-media", 0
+    metadata = _post_metadata(driver, link)
+    if not metadata:
+        return "no-post-date", 0
     saved = 0
+    skipped = 0
     for n, url in enumerate(urls, 1):
         suffix = "" if n == 1 else "_%d" % n
         path = os.path.join(out_dir, "%s%s.jpg" % (code, suffix))
-        if os.path.exists(path):
+        if os.path.exists(path) and read_post_metadata(path):
+            skipped += 1
             continue
-        try:
-            _fetch(url, jar, path)
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            pending = os.path.join(tmp, "image.jpg")
+            _fetch(url, jar, pending)
+            jpeg_exif(pending, metadata)
+            os.replace(pending, path)
+            write_post_metadata(path, metadata)
             saved += 1
-        except Exception:
-            continue
-    return ("ok" if saved else "no-media"), saved
+    return ("ok" if saved else "skip" if skipped else "no-media"), saved

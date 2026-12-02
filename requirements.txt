@@ -10,4 +10,5 @@ moviepy
 # Imported directly by app.py, not just pulled in via moviepy.
 numpy
 pillow
+piexif
 imageio-ffmpeg
