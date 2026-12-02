@@ -1,4 +1,4 @@
-"""Run the browser to Termux to asset repository to Vercel reel pipeline."""
+"""Run the browser to Termux to asset repository to Vercel media pipeline."""
 import argparse
 import hashlib
 from http.client import HTTPException
@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -26,7 +27,53 @@ from post_metadata import original_post_metadata, read_post_metadata, write_post
 from write_keys_sidecar import key_for
 
 STAGES = ("download", "upload", "render", "collect", "publish", "verify")
-ASSETS = "https://github.com/Swotboysandy/memepageassets.git"
+HOST_CONFIG = json.loads(Path(__file__).with_name("pipeline_hosts.json").read_text(encoding="utf-8"))
+
+IMAGE_PROBE = """
+import json, sys
+from PIL import Image, ImageOps
+with Image.open(sys.argv[1]) as image:
+    image.load()
+    print(json.dumps([image.format, ImageOps.exif_transpose(image).size,
+                      image.getexif().get_ifd(34665).get(36867)]))
+"""
+
+
+def asset_host(args, media):
+    routes = HOST_CONFIG["routes"].get(args.preset.lower(), {})
+    name = routes.get(media, HOST_CONFIG["defaultReels"] if media == "reels" else None)
+    if name is None:
+        raise ValueError(f"No {media} host configured for publishing preset {args.preset}")
+    host = dict(HOST_CONFIG["hosts"][name])
+    if media == "reels":
+        if args.assets_branch:
+            host["branch"] = args.assets_branch
+        if args.vercel_url:
+            host["videoBaseUrl"] = f"{args.vercel_url.rstrip('/')}/{host['directory']}"
+    return host
+
+
+def post_date(path, *, use_sidecar=True):
+    try:
+        metadata = read_post_metadata(path) if use_sidecar else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        metadata = None
+    if metadata:
+        return metadata["original_post_date"]
+    if path.suffix.lower() != ".mp4":
+        return None
+    # Instaloader's original download names encode post.date_utc (app.py).
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)_UTC_branded", path.stem)
+    try:
+        if match:
+            return datetime.strptime(match[1], "%Y-%m-%d_%H-%M-%S").isoformat() + "Z"
+        # branding._encode_brand writes creation_time from the source date sidecar.
+        tags = json.loads(run(probe_args(path), capture=True, timeout=60))["format"].get("tags", {})
+        if stamp := tags.get("creation_time"):
+            return original_post_metadata("", stamp)["original_post_date"]
+    except (ValueError, subprocess.CalledProcessError):
+        pass
+    return None
 
 
 def log(message):
@@ -145,9 +192,14 @@ class Counts:
 
 
 class Pipeline:
-    def __init__(self, args, directory):
+    def __init__(self, args, directory, media, host):
         self.args = args
+        self.image = media == "images"
+        self.extension = ".jpg" if self.image else ".mp4"
+        self.host = host
+        self.base_url = host["baseUrl" if self.image else "videoBaseUrl"].rstrip("/")
         self.directory = directory
+        directory.mkdir(parents=True, exist_ok=True)
         self.state_file = directory / "state.json"
         self.state = (json.loads(self.state_file.read_text(encoding="utf-8"))
                       if self.state_file.exists() else {"batches": {}, "items": {}})
@@ -156,7 +208,7 @@ class Pipeline:
         self.sources = directory / "sources"
         self.sources.mkdir(exist_ok=True)
         self.assets = directory / "assets"
-        self.outputs = ROOT / "branded_videos"
+        self.outputs = directory / "renders" if self.image else ROOT / "branded_videos"
         self.outputs.mkdir(exist_ok=True)
         # Native Windows OpenSSH accepts drive-letter paths in explicit argv.
         native = Path(os.environ.get("WINDIR", "C:/Windows")) / "System32/OpenSSH"
@@ -171,15 +223,22 @@ class Pipeline:
         write_json(self.state_file, self.state)
 
     def items(self):
-        links = {shortcode(url): url for account in self.args.accounts
-                 for url in self.accounts.get(account, [])}
+        links = {}
+        for account in self.args.accounts:
+            selected = self.accounts.get(account, {} if self.image else [])
+            if self.image:
+                for url, codes in selected.items():
+                    links.update(dict.fromkeys(codes, url))
+            else:
+                links.update({shortcode(url): url for url in selected})
         for code, url in links.items():
             source = self.state["items"].setdefault(code, {})
-            name = f"{self.args.preset}-{code}_branded.mp4"
+            name = f"{self.args.preset}-{code}_branded{self.extension}"
             yield code, url, source, source.setdefault("renders", {}).setdefault(name, {}), name
 
     def require_batch(self):
-        missing = [account for account in self.args.accounts if account not in self.accounts]
+        missing = [account for account in self.args.accounts if account not in self.accounts
+                   or (self.image and not all(self.accounts[account].values()))]
         if missing:
             raise ValueError(f"Download must select a batch for {', '.join(missing)} first")
 
@@ -206,6 +265,8 @@ class Pipeline:
     def download(self, counts):
         items = list(self.items())
         complete = all(account in self.accounts for account in self.args.accounts)
+        if self.image and complete:
+            complete = all(all(self.accounts[account].values()) for account in self.args.accounts)
         if complete and all(self.downloaded(code, source)
                             for code, _, source, _, _ in items):
             for code, _, _, _, _ in items:
@@ -224,6 +285,9 @@ class Pipeline:
         try:
             if not browser_media.sign_in(driver, cookies):
                 raise RuntimeError("Instagram rejected the saved session")
+            if self.image:
+                self.download_images(driver, jar, browser_media, counts)
+                return
             for account in self.args.accounts:
                 if account in self.accounts:
                     continue
@@ -263,8 +327,53 @@ class Pipeline:
         finally:
             driver.quit()
 
+    def download_images(self, driver, jar, browser_media, counts):
+        for account in self.args.accounts:
+            if account not in self.accounts:
+                links = browser_media.collect_links(driver, account, self.args.count, "post")
+                if not links:
+                    counts.record("failed", account, "browser found no image post links")
+                    continue
+                for url in links:
+                    shortcode(url)
+                self.accounts[account] = dict.fromkeys(links, [])
+                self.save()
+            for url, codes in self.accounts[account].items():
+                if codes and all(self.downloaded(code, self.state["items"][code]) for code in codes):
+                    for code in codes:
+                        counts.record("skipped", code, "already downloaded")
+                    continue
+                try:
+                    paths = []
+                    status, _ = browser_media.download_images(driver, jar, url, str(self.sources), paths=paths)
+                    if status not in {"ok", "skip"} or not paths:
+                        raise ValueError(status)
+                    selected = []
+                    for filename in paths:
+                        path = Path(filename)
+                        code = path.stem
+                        metadata = read_post_metadata(path)
+                        if not metadata or shortcode(metadata["source_url"]) != shortcode(url):
+                            raise ValueError("Original Instagram post metadata missing or mismatched")
+                        checksum = digest(path)
+                        source = self.state["items"].setdefault(code, {})
+                        if source.get("sha256", checksum) != checksum:
+                            raise ValueError(f"Downloaded source changed: {code}")
+                        image_format, size, date = json.loads(run(self.media_probe(path), capture=True, timeout=60))
+                        if image_format != "JPEG" or date != self.exif_date(metadata):
+                            raise ValueError(f"Expected a JPEG with the original post date: {code}")
+                        source.update(metadata=metadata, sha256=checksum, size=size)
+                        selected.append(code)
+                    self.accounts[account][url] = selected
+                    self.save()
+                    for code in selected:
+                        counts.record("ok" if status == "ok" else "skipped", code,
+                                      self.state["items"][code]["metadata"]["original_post_date"])
+                except Exception as exc:
+                    counts.record("failed", url, exc)
+
     def downloaded(self, code, source):
-        local = self.sources / f"{code}.mp4"
+        local = self.sources / f"{code}{self.extension}"
         if not source.get("sha256") or not local.is_file() or digest(local) != source["sha256"]:
             return False
         ensure_metadata(local, source["metadata"])
@@ -296,7 +405,7 @@ class Pipeline:
     def upload(self, code, _url, source, render, name):
         if self.collected(render, name):
             return "skipped", "verified render already collected"
-        local = self.sources / f"{code}.mp4"
+        local = self.sources / f"{code}{self.extension}"
         if not local.is_file() or not source.get("sha256"):
             raise ValueError("download prerequisite missing")
         if digest(local) != source["sha256"] or read_post_metadata(local) != source["metadata"]:
@@ -337,6 +446,25 @@ class Pipeline:
         finally:
             sidecar.unlink(missing_ok=True)
 
+    def media_probe(self, path):
+        return [sys.executable, "-c", IMAGE_PROBE, str(path)] if self.image else probe_args(path)
+
+    def phone_probe(self, path):
+        return shlex.join(["python", "-c", IMAGE_PROBE, path] if self.image else probe_args(path))
+
+    @staticmethod
+    def exif_date(metadata):
+        return datetime.fromisoformat(metadata["original_post_date"].replace("Z", "+00:00")).strftime(
+            "%Y:%m:%d %H:%M:%S")
+
+    def validate_render(self, probe, source):
+        if self.image:
+            image_format, size, date = json.loads(probe)
+            if (image_format, size, date) != ("JPEG", source["size"], self.exif_date(source["metadata"])):
+                raise ValueError("JPEG dimensions or embedded original post date differ from the source")
+        else:
+            validate(probe, source["metadata"], source_hash=source["sha256"])
+
     def render(self, code, _url, source, render, name):
         if self.collected(render, name):
             return "skipped", "verified render already collected"
@@ -345,10 +473,14 @@ class Pipeline:
         self.reach_phone()
         out = f"out/{name}"
         # The phone-wide lock also serializes against an orphaned SSH render.
-        # Publish the MP4 only after the renderer exits successfully.
-        probe = shlex.join(probe_args(out))
+        probe = self.phone_probe(out)
         pending = f"out/.pending-{name}"
         preset = shlex.quote(self.args.preset)
+        input_path = f"in/{code}{self.extension}"
+        # Invalidate stale image renders if the input or its original date changed.
+        reuse = (f" && cmp -s {input_path}.json {out}.json && "
+                 f'test "$(cat {out}.source 2>/dev/null)" = {source["sha256"]}') if self.image else ""
+        remember = f'printf "%s\\n" {source["sha256"]} > {out}.source' if self.image else ""
         command = f"""
 set -eu
 cd "$HOME/reelphone"
@@ -358,7 +490,7 @@ done
 mkdir -p out
 exec 9>.pipeline-render.lock
 flock -w 1800 9
-if test -f {out}; then
+if test -f {out}{reuse}; then
     if {probe} >/dev/null; then
         printf 'skipped\n'
         sha256sum {out}
@@ -367,18 +499,19 @@ if test -f {out}; then
     fi
     mv {out} {out}.rejected
 fi
-printf '%s  %s\n' {source["sha256"]} in/{code}.mp4 | sha256sum -c >&2
-test -s in/{code}.mp4.json
+printf '%s  %s\n' {source["sha256"]} {input_path} | sha256sum -c >&2
+test -s {input_path}.json
 termux-wake-lock >&2
 trap 'termux-wake-unlock >&2' EXIT
 cd engine
 export BRAND_LOGO_PACKS_DIR="$PWD/assets"
 rm -f ../{pending} ../{pending}.json
-python reelphone.py ../in/{code}.mp4 {preset} ../{pending} >&2
+python reelphone.py ../{input_path} {preset} ../{pending} >&2
 cd ..
-{shlex.join(probe_args(pending))} >/dev/null
+{self.phone_probe(pending)} >/dev/null
 mv {pending}.json {out}.json
 mv {pending} {out}
+{remember}
 printf 'ok\n'
 sha256sum {out}
 {probe}
@@ -387,7 +520,7 @@ sha256sum {out}
         status, checksum_line, probe_json = self.ssh_run(command, capture=True, timeout=3600).split("\n", 2)
         checksum = checksum_line.split()[0]
         try:
-            validate(probe_json, source["metadata"], source_hash=source["sha256"])
+            self.validate_render(probe_json, source)
         except (ValueError, KeyError) as exc:
             self.reach_phone()
             self.ssh_run(
@@ -399,7 +532,7 @@ sha256sum {out}
         render["rendered"] = True
         render["phone_sha256"] = checksum
         self.save()
-        return status, "ffprobe verified the phone output"
+        return status, "JPEG dimensions and EXIF verified on phone" if self.image else "ffprobe verified the phone output"
 
     def collect(self, _code, _url, source, render, name):
         if not render.get("rendered"):
@@ -409,7 +542,7 @@ sha256sum {out}
             ensure_metadata(final, source["metadata"])
             return "skipped", "local SHA-256 matches verified render"
         self.reach_phone()
-        pending = final.with_suffix(".part.mp4")
+        pending = final.with_suffix(f".part{self.extension}")
         remote = f"reelphone/out/{name}"
         expected = self.ssh_run(f"cd ~ && sha256sum {remote}", capture=True).split()[0]
         if render.get("phone_sha256", expected) != expected:
@@ -424,14 +557,13 @@ sha256sum {out}
         try:
             if digest(candidate) != expected:
                 raise ValueError("Collected file differs from phone output")
-            validate(run(probe_args(candidate), capture=True, timeout=60),
-                     source["metadata"], source_hash=source["sha256"])
+            self.validate_render(run(self.media_probe(candidate), capture=True, timeout=60), source)
             if candidate == pending:
                 pending.replace(final)
             write_post_metadata(final, source["metadata"])
             render["sha256"] = expected
             self.save()
-            return status, "local ffprobe and SHA-256 verified"
+            return status, "local media and SHA-256 verified"
         finally:
             pending.unlink(missing_ok=True)
 
@@ -441,7 +573,7 @@ sha256sum {out}
     def publish(self, counts):
         self.require_batch()
         pending = []
-        for _, _, _, render, name in self.items():
+        for _, _, source, render, name in self.items():
             local = self.outputs / name
             if not render.get("sha256"):
                 counts.record("failed", name, "collect prerequisite missing")
@@ -450,48 +582,52 @@ sha256sum {out}
             elif not local.is_file() or digest(local) != render["sha256"]:
                 counts.record("failed", name, "local render missing or changed")
             else:
-                pending.append((name, local, render))
-        if not pending or counts.values["failed"]:
-            for name, _, _ in pending:
+                pending.append((name, local, source, render))
+        if counts.values["failed"]:
+            for name, _, _, _ in pending:
                 counts.record("skipped", name, "another render failed the publish checks")
             return
         try:
             self.publish_batch(pending)
         except Exception as exc:
-            for name, _, _ in pending:
+            for name in [item[0] for item in pending] or ["asset repository"]:
                 counts.record("failed", name, exc)
             return
-        for name, _, _ in pending:
-            counts.record("ok", name, f'confirmed on origin/{self.args.assets_branch} at {render["published"][:12]}')
+        for name, _, _, render in pending:
+            counts.record("ok", name, f'confirmed on origin/{self.host["branch"]} at {render["published"][:12]}')
 
     def publish_batch(self, pending):
-        branch = self.args.assets_branch
+        branch = self.host["branch"]
+        repo = self.host["repo"]
+        folder = self.host["directory"]
         if not (self.assets / ".git").exists():
             # Clone into a temporary checkout so an interrupted clone is safe to retry.
-            log(f"publish cloning memepageassets/{branch}")
+            log(f"publish cloning {repo}/{branch}")
             with tempfile.TemporaryDirectory(dir=self.directory, prefix="assets-cloning-") as staging:
                 checkout = Path(staging) / "checkout"
                 run(["git", "clone", "--progress", "--depth", "1", "--branch", branch,
-                     ASSETS, str(checkout)], timeout=900)
+                     repo, str(checkout)], timeout=900)
                 checkout.rename(self.assets)
-        if self.git("remote", "get-url", "origin", capture=True) != ASSETS:
+        if self.git("remote", "get-url", "origin", capture=True) != repo:
             raise ValueError("Unexpected origin in pipeline asset checkout")
         remote_ref = f"refs/remotes/origin/{branch}"
         self.git("fetch", "--depth", "1", "origin", f"+refs/heads/{branch}:{remote_ref}")
         # This checkout belongs to the pipeline. Rebuild any unpushed transaction
         # from the remote tip and the verified local renders.
         self.git("reset", "--hard", remote_ref)
-        vid = self.assets / "vid"
-        vid.mkdir(exist_ok=True)
-        manifest_path = vid / "manifest.json"
+        media_dir = self.assets / folder
+        media_dir.mkdir(exist_ok=True)
+        manifest_path = media_dir / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else []
         # An interrupted transaction may have left untracked files in this
         # checkout. Include only files from the remote tip or this transaction.
-        tracked = self.git("ls-files", "-z", "--", "vid", capture=True).split("\0")
-        files = {Path(path).name for path in tracked if Path(path).parent == Path("vid")
-                 and Path(path).suffix == ".mp4"}
-        for name, local, _ in pending:
-            public = vid / name
+        tracked = set(self.git("ls-files", "-z", "--", folder, capture=True).split("\0"))
+        suffixes = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"} if self.image else {".mp4"}
+        files = {Path(path).name for path in tracked if Path(path).parent == Path(folder)
+                 and Path(path).suffix.lower() in suffixes}
+        staged = [f"{folder}/{name}" for name in ("manifest.json", "keys.json", "dates.json")]
+        for name, local, source, _ in pending:
+            public = media_dir / name
             if name in files:
                 if digest(public) != digest(local):
                     raise ValueError(f"Different file already published as {name}")
@@ -500,32 +636,69 @@ sha256sum {out}
                 shutil.copyfile(local, temporary)
                 temporary.replace(public)
                 files.add(name)
+            write_post_metadata(public, source["metadata"])
+            staged.extend((f"{folder}/{name}", f"{folder}/{name}.json"))
         ordered = list(dict.fromkeys(name for name in manifest if name in files))
         ordered.extend(sorted(files.difference(ordered)))
         write_json(manifest_path, ordered)
-        keys = {}
+        keys_path = media_dir / "keys.json"
+        keys = json.loads(keys_path.read_text(encoding="utf-8")) if keys_path.exists() and self.image else {}
+        keys = {name: key for name, key in keys.items() if name in files}
+        dates = {}
         for name in sorted(files):
-            key = key_for(str(vid / name))
-            if key:
+            path = media_dir / name
+            # Ignore untracked sidecars left by interrupted transactions.
+            if f"{folder}/{name}.json" not in tracked and f"{folder}/{name}.json" not in staged:
+                date = post_date(path, use_sidecar=False)
+            else:
+                date = post_date(path)
+            if date:
+                dates[name] = date
+            if not self.image and (key := key_for(str(path))):
                 keys[name] = key
-        for name, _, _ in pending:
+        for name, _, source, _ in pending:
+            if self.image:
+                keys[name] = source["sha256"][:32]
             if name not in keys:
                 raise ValueError(f"Cannot publish {name} without its instalaz_key")
-        write_json(vid / "keys.json", keys)
-        self.git("add", "--", "vid/manifest.json", "vid/keys.json", *(f"vid/{name}" for name, _, _ in pending))
+        write_json(keys_path, keys)
+        write_json(media_dir / "dates.json", dates)
+        self.git("add", "--", *staged)
         if self.git("diff", "--cached", "--name-only", capture=True):
-            self.git("commit", "-m", "Publish verified Termux reel renders")
+            self.git("commit", "-m", "Publish verified Termux media and original post dates")
             self.git("push", "origin", f"HEAD:refs/heads/{branch}")
         commit = self.git("rev-parse", "HEAD", capture=True)
         advertised = self.git("ls-remote", "--exit-code", "origin", f"refs/heads/{branch}", capture=True)
         if advertised.split()[0] != commit:
             raise RuntimeError("Asset origin moved during publishing. Rerun to reconcile remote files")
-        for _, _, render in pending:
+        for _, _, _, render in pending:
             render["published"] = commit
         self.save()
 
+    def verify_dates(self):
+        folder = self.assets / self.host["directory"]
+        if not (folder / "dates.json").is_file():
+            raise ValueError("Publish the dates sidecar before verifying it")
+        expected = {name: json.loads((folder / name).read_text(encoding="utf-8"))
+                    for name in ("manifest.json", "dates.json")}
+        deadline = time.monotonic() + self.args.verify_timeout
+        while True:
+            try:
+                for name, value in expected.items():
+                    with urlopen(f"{self.base_url}/{name}", timeout=20) as response:
+                        if json.load(response) != value:
+                            raise ValueError(f"Vercel {name} differs from the published checkout")
+                break
+            except (OSError, ValueError, HTTPException):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(10, max(0, deadline - time.monotonic())))
+        log(f"{self.base_url}/dates.json verified: "
+            f'{len(expected["dates.json"])}/{len(expected["manifest.json"])} dated')
+
     def verify(self, counts):
         self.require_batch()
+        self.verify_dates()
         pending = {}
         for _, _, _, render, name in self.items():
             if not render.get("published"):
@@ -552,26 +725,32 @@ sha256sum {out}
             for name, (size, render) in list(pending.items()):
                 sampled = render["verify_sample"]
                 try:
-                    url = f"{self.args.vercel_url.rstrip('/')}/vid/{quote(name)}"
+                    url = f"{self.base_url}/{quote(name)}"
                     headers = {"Accept-Encoding": "identity"}
                     if not sampled:
                         headers["Range"] = "bytes=0-0"
                     with urlopen(Request(url, headers=headers), timeout=20) as response:
-                        if "video/" not in response.headers.get("Content-Type", ""):
-                            raise ValueError("Vercel response is not a video")
+                        if not response.headers.get("Content-Type", "").startswith("image/" if self.image else "video/"):
+                            raise ValueError("Vercel returned an unexpected media type")
                         if sampled:
-                            served = sum(len(chunk) for chunk in iter(lambda: response.read(1024 * 1024), b""))
+                            checksum = hashlib.sha256()
+                            served = 0
+                            for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                                served += len(chunk)
+                                checksum.update(chunk)
                             if served != size:
                                 raise ValueError(f"Vercel served {served} bytes, local copy has {size}")
+                            if checksum.hexdigest() != render["sha256"]:
+                                raise ValueError("Vercel SHA-256 differs from the local render")
                         elif not response.read(1):
-                            raise ValueError("Vercel sent an empty video response")
+                            raise ValueError("Vercel sent an empty media response")
                 except (OSError, ValueError, HTTPException) as exc:
                     errors[name] = str(exc)
                 else:
                     render["verified"] = True
                     self.save()
                     del pending[name]
-                    counts.record("ok", name, "Vercel bytes matched" if sampled else "Vercel serves video")
+                    counts.record("ok", name, "Vercel SHA-256 matched" if sampled else "Vercel serves media")
             if not pending:
                 return
             if time.monotonic() >= deadline:
@@ -584,9 +763,11 @@ sha256sum {out}
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--accounts", required=True, help="Comma-separated Instagram usernames")
-    parser.add_argument("--count", type=int, default=20, help="Reels per account")
-    parser.add_argument("--preset", required=True, choices=BRAND_PRESETS)
+    parser.add_argument("--accounts", help="Comma-separated Instagram usernames")
+    parser.add_argument("--count", type=int, default=20, help="Posts per account per selected media type")
+    parser.add_argument("--preset", choices=BRAND_PRESETS)
+    parser.add_argument("--media", choices=("reels", "images", "both"), default="reels")
+    parser.add_argument("--backfill-dates", action="store_true", help="Publish and verify sidecars on all configured hosts")
     parser.add_argument("--only", choices=STAGES, help="Run a single stage")
     for stage in STAGES:
         parser.add_argument(f"--skip-{stage}", action="store_true")
@@ -594,12 +775,17 @@ def parse_args():
     parser.add_argument("--phone", default="u0@192.168.29.2")
     parser.add_argument("--phone-port", type=int, default=8022)
     parser.add_argument("--phone-key", default="C:/Users/sunny/.ssh/termux_phone")
-    parser.add_argument("--assets-branch", default="master")
-    parser.add_argument("--vercel-url", default="https://memepageassets.vercel.app")
+    parser.add_argument("--assets-branch")
+    parser.add_argument("--vercel-url")
     parser.add_argument("--verify-timeout", type=int, default=900)
     parser.add_argument("--sample", type=int, default=3)
     args = parser.parse_args()
-    args.accounts = list(dict.fromkeys(account.strip().lower() for account in args.accounts.split(",")))
+    if not args.backfill_dates and (not args.accounts or not args.preset):
+        parser.error("--accounts and --preset are required for media runs")
+    if args.backfill_dates and (args.accounts or args.preset or args.only or
+                               any(getattr(args, f"skip_{stage}") for stage in STAGES)):
+        parser.error("--backfill-dates runs independently of account and stage options")
+    args.accounts = list(dict.fromkeys(account.strip().lower() for account in args.accounts.split(","))) if args.accounts else []
     if any(not re.fullmatch(r"[a-z0-9_.]{1,30}", account) for account in args.accounts):
         parser.error("--accounts must contain valid Instagram usernames")
     if min(args.count, args.verify_timeout, args.sample) < 1:
@@ -613,45 +799,68 @@ def main():
     args = parse_args()
     directory = args.state_dir.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    failed = False
     try:
         with exclusive(directory / "lock"):
-            pipeline = Pipeline(args, directory)
-            for stage in STAGES:
-                counts = Counts(stage)
-                try:
-                    selected = args.only == stage if args.only else not getattr(args, f"skip_{stage}")
-                    if not selected or failed:
-                        count = len(list(pipeline.items())) or len(args.accounts)
-                        counts.values["skipped"] = count
-                        log(f"{stage} skipped - {'earlier stage failed' if failed else 'disabled'}")
-                    elif stage in {"upload", "render", "collect"}:
-                        pipeline.each(counts, getattr(pipeline, stage))
-                    else:
-                        getattr(pipeline, stage)(counts)
-                except Exception as exc:
-                    counts.record("failed", "stage", exc)
-                finally:
-                    counts.summary()
-                failed = failed or bool(counts.values["failed"])
-            if failed:
-                log("Run failed. Fix the reported error and rerun the same command to resume.")
-                return 1
-            if not args.only and not args.skip_verify:
-                pipeline.require_batch()
-                if all(render.get("verified") for _, _, _, render, _ in pipeline.items()):
-                    log("Pipeline verified on Vercel.")
-                    return 0
-                log("Pipeline incomplete. Some selected items have not been verified on Vercel.")
-                return 1
-            log("Selected stages finished. See counts above.")
-            return 0
+            if args.backfill_dates:
+                failed = False
+                for name, host in HOST_CONFIG["hosts"].items():
+                    media = "images" if "baseUrl" in host else "reels"
+                    checkout = directory / ("images" if media == "images" else ".")
+                    try:
+                        pipeline = Pipeline(args, checkout, media, host)
+                        pipeline.publish_batch([])
+                        pipeline.verify_dates()
+                    except Exception as exc:
+                        log(f"{name} backfill failed: {exc}")
+                        failed = True
+                return int(failed)
+            kinds = ("reels", "images") if args.media == "both" else (args.media,)
+            hosts = [asset_host(args, media) for media in kinds]
+            results = []
+            for media, host in zip(kinds, hosts):
+                log(f"Running {media} pipeline")
+                workspace = directory / ("images" if media == "images" else ".")
+                results.append(run_pipeline(Pipeline(args, workspace, media, host)))
+            return max(results)
     except KeyboardInterrupt:
         log("Interrupted. Rerun the same command to resume.")
         return 130
     except Exception as exc:
         log(f"Pipeline stopped: {exc}")
         return 1
+
+
+def run_pipeline(pipeline):
+    args = pipeline.args
+    failed = False
+    for stage in STAGES:
+        counts = Counts(stage)
+        try:
+            selected = args.only == stage if args.only else not getattr(args, f"skip_{stage}")
+            if not selected or failed:
+                counts.values["skipped"] = len(list(pipeline.items())) or len(args.accounts)
+                log(f"{stage} skipped - {'earlier stage failed' if failed else 'disabled'}")
+            elif stage in {"upload", "render", "collect"}:
+                pipeline.each(counts, getattr(pipeline, stage))
+            else:
+                getattr(pipeline, stage)(counts)
+        except Exception as exc:
+            counts.record("failed", "stage", exc)
+        finally:
+            counts.summary()
+        failed = failed or bool(counts.values["failed"])
+    if failed:
+        log("Run failed. Fix the reported error and rerun the same command to resume.")
+        return 1
+    if not args.only and not args.skip_verify:
+        pipeline.require_batch()
+        if all(render.get("verified") for _, _, _, render, _ in pipeline.items()):
+            log("Pipeline verified on Vercel.")
+            return 0
+        log("Pipeline incomplete. Some selected items have not been verified on Vercel.")
+        return 1
+    log("Selected stages finished. See counts above.")
+    return 0
 
 
 if __name__ == "__main__":

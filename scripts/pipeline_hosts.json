@@ -1,0 +1,21 @@
+{
+  "routes": {
+    "sandy_dumps_here": {"images": "instimage"},
+    "epicmemeoclock": {"reels": "memepageassets"}
+  },
+  "defaultReels": "memepageassets",
+  "hosts": {
+    "instimage": {
+      "repo": "https://github.com/Swotboysandy/instimage.git",
+      "branch": "master",
+      "directory": "images",
+      "baseUrl": "https://instimage.vercel.app/images"
+    },
+    "memepageassets": {
+      "repo": "https://github.com/Swotboysandy/memepageassets.git",
+      "branch": "master",
+      "directory": "vid",
+      "videoBaseUrl": "https://memepageassets.vercel.app/vid"
+    }
+  }
+}

@@ -251,8 +251,8 @@ def download_video(driver, jar, link, out_dir):
             pass
 
 
-def download_images(driver, jar, link, out_dir):
-    """Download every full-resolution image of one post. Returns (status, count)."""
+def download_images(driver, jar, link, out_dir, *, paths=None):
+    """Return (status, new image count), optionally recording all available paths."""
     code = link.rstrip("/").split("/")[-1]
     urls = image_urls_for_post(driver, link)
     if not urls:
@@ -267,6 +267,8 @@ def download_images(driver, jar, link, out_dir):
         path = os.path.join(out_dir, "%s%s.jpg" % (code, suffix))
         if os.path.exists(path) and read_post_metadata(path):
             skipped += 1
+            if paths is not None:
+                paths.append(path)
             continue
         with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
             pending = os.path.join(tmp, "image.jpg")
@@ -275,4 +277,6 @@ def download_images(driver, jar, link, out_dir):
             os.replace(pending, path)
             write_post_metadata(path, metadata)
             saved += 1
+            if paths is not None:
+                paths.append(path)
     return ("ok" if saved else "skip" if skipped else "no-media"), saved

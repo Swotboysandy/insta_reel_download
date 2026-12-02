@@ -86,7 +86,7 @@ in the Studio's branding config.
 - Branded outputs go to `branded_videos/`.
 - `download_history.json` records which shortcodes have been downloaded so profile crawls can skip them. Wiped automatically when "Delete All Videos" is clicked.
 
-## Automated reel pipeline
+## Automated media pipeline
 
 Run from the repository root with Python dependencies, Chrome, FFmpeg/ffprobe,
 Git, and OpenSSH installed on the PC. Use the saved Instagram session from the
@@ -103,10 +103,24 @@ The count is per account. The pipeline downloads reels and their original
 Instagram timestamps, sends them to Termux, renders one at a time, and collects
 verified files under `branded_videos/`. It appends the videos to `vid/` on the
 asset repository's `master` branch, regenerates `manifest.json` and
-`keys.json`, and polls Vercel for every new video. It downloads a random
-sample and compares the response byte counts with the local files.
+`keys.json` and `dates.json`, and polls Vercel for every new video. It downloads
+a random sample and compares SHA-256 checksums with the local files.
 
-Use the same accounts, count, and preset to run one stage against the saved batch.
+`--media` defaults to `reels`. Use `--media images` for image posts or
+`--media both` for both media types. Images use the browser image downloader
+and the Termux wallpaper renderer. Set up image publishing credentials and
+the preset's image host in `scripts/pipeline_hosts.json`.
+
+```powershell
+python -X utf8 scripts/pipeline.py --accounts aiartzen --media images --count 3 --preset sandy_dumps_here
+python -X utf8 scripts/pipeline.py --backfill-dates
+```
+
+The backfill regenerates and verifies the sidecars on every configured host.
+`dates.json` maps each filename with a known original post date to an ISO 8601
+timestamp. Files with unknown original dates are omitted.
+
+Use the same accounts, media, count, and preset to run one stage against the saved batch.
 
 ```powershell
 python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only download
