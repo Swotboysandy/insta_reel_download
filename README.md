@@ -85,3 +85,49 @@ in the Studio's branding config.
 - Downloaded videos go to `downloaded_reels/`.
 - Branded outputs go to `branded_videos/`.
 - `download_history.json` records which shortcodes have been downloaded so profile crawls can skip them. Wiped automatically when "Delete All Videos" is clicked.
+
+## Automated reel pipeline
+
+Run from the repository root with Python dependencies, Chrome, FFmpeg/ffprobe,
+Git, and OpenSSH installed on the PC. Use the saved Instagram session from the
+browser downloader above. Set up the Termux renderer and preset assets as
+described above. Termux also needs `sshd`, `flock`, and the
+`termux-wake-lock` and `termux-wake-unlock` commands. The PC needs Git push
+credentials for `Swotboysandy/memepageassets`.
+
+```powershell
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock
+```
+
+The count is per account. The pipeline downloads reels and their original
+Instagram timestamps, sends them to Termux, renders one at a time, and collects
+verified files under `branded_videos/`. It appends the videos to `vid/` on the
+asset repository's `master` branch, regenerates `manifest.json` and
+`keys.json`, and polls Vercel for every new video. It downloads a random
+sample and compares the response byte counts with the local files.
+
+Use the same accounts, count, and preset to run one stage against the saved batch.
+
+```powershell
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only download
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only upload
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only render
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only collect
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only publish
+python -X utf8 scripts/pipeline.py --accounts memezar,daquan --count 20 --preset epicmemeOclock --only verify
+```
+
+Use `--skip-download`, `--skip-upload`, `--skip-render`, `--skip-collect`,
+`--skip-publish`, or `--skip-verify` to omit individual stages. The default
+phone is `u0@192.168.29.2` on port `8022` with the key
+`C:/Users/sunny/.ssh/termux_phone`. Use `--phone`, `--phone-port`, and
+`--phone-key` if those change. Use `--verify-timeout` to extend the default
+15-minute deployment wait.
+
+If the phone drops off Wi-Fi or Android stops Termux, reconnect it, open
+Termux, and run `sshd` if needed. Then rerun the same pipeline command.
+Keep `.pipeline/` intact. It holds the selected reels, downloads, checkpoints,
+and a private asset checkout. The pipeline checks for completed phone files
+after a disconnect and retries interrupted renders serially. Use a new
+`--state-dir` to select a fresh batch for the same accounts, count, and preset
+after finishing the current one.
