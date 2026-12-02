@@ -144,6 +144,22 @@ def shortcode(url):
     return match[1]
 
 
+def check_source_account(url, selected_accounts=()):
+    shortcode(url)
+    parts = urlsplit(url).path.strip("/").split("/")
+    accounts = {account.lower() for account in selected_accounts}
+    if len(parts) == 3:
+        accounts.add(parts[0].lower())
+    blocked = accounts.intersection(account.lower() for account in HOST_CONFIG["blockedSourceAccounts"])
+    if blocked:
+        raise ValueError(f"Blocked Instagram source: {', '.join(sorted(blocked))}")
+
+
+def image_sequence_number(name):
+    match = re.fullmatch(r"img \(([1-9][0-9]*)\)\.jpg", name)
+    return int(match[1]) if match else 0
+
+
 def probe_args(path):
     return [
         "ffprobe", "-v", "error", "-show_entries",
@@ -573,8 +589,15 @@ sha256sum {out}
     def publish(self, counts):
         self.require_batch()
         pending = []
-        for _, _, source, render, name in self.items():
+        for _, url, source, render, name in self.items():
             local = self.outputs / name
+            accounts = (account for account in self.args.accounts
+                        if url in self.accounts.get(account, ()))
+            try:
+                check_source_account(source["metadata"]["source_url"], accounts)
+            except (KeyError, ValueError) as exc:
+                counts.record("failed", name, exc)
+                continue
             if not render.get("sha256"):
                 counts.record("failed", name, "collect prerequisite missing")
             elif render.get("published"):
@@ -626,7 +649,28 @@ sha256sum {out}
         files = {Path(path).name for path in tracked if Path(path).parent == Path(folder)
                  and Path(path).suffix.lower() in suffixes}
         staged = [f"{folder}/{name}" for name in ("manifest.json", "keys.json", "dates.json")]
+        keys_path = media_dir / "keys.json"
+        keys = json.loads(keys_path.read_text(encoding="utf-8")) if keys_path.exists() else {}
+        keys = {name: key for name, key in keys.items() if name in files}
+        sequence_path = media_dir / "image-sequence.json"
+        if self.image:
+            high_water = (json.loads(sequence_path.read_text(encoding="utf-8"))["lastAssigned"]
+                          if f"{folder}/{sequence_path.name}" in tracked else 0)
+            high_water = max(high_water, max(map(image_sequence_number, files | set(manifest)), default=0))
+            image_names = {key: name for name, key in keys.items() if image_sequence_number(name)}
+        published = []
         for name, local, source, _ in pending:
+            metadata = read_post_metadata(local)
+            if metadata != source["metadata"]:
+                raise ValueError(f"Local post sidecar differs from the recorded source: {name}")
+            check_source_account(metadata["source_url"])
+            if self.image:
+                key = source["sha256"][:32]
+                if key not in image_names:
+                    high_water += 1
+                    image_names[key] = f"img ({high_water}).jpg"
+                name = image_names[key]
+                keys[name] = key
             public = media_dir / name
             if name in files:
                 if digest(public) != digest(local):
@@ -636,33 +680,34 @@ sha256sum {out}
                 shutil.copyfile(local, temporary)
                 temporary.replace(public)
                 files.add(name)
-            write_post_metadata(public, source["metadata"])
+            write_post_metadata(public, metadata)
             staged.extend((f"{folder}/{name}", f"{folder}/{name}.json"))
+            published.append(name)
+        if self.image and pending:
+            write_json(sequence_path, {"lastAssigned": high_water})
+            staged.append(f"{folder}/{sequence_path.name}")
         ordered = list(dict.fromkeys(name for name in manifest if name in files))
         ordered.extend(sorted(files.difference(ordered)))
         write_json(manifest_path, ordered)
-        keys_path = media_dir / "keys.json"
-        keys = json.loads(keys_path.read_text(encoding="utf-8")) if keys_path.exists() and self.image else {}
-        keys = {name: key for name, key in keys.items() if name in files}
-        dates = {}
+        dates_path = media_dir / "dates.json"
+        dates = json.loads(dates_path.read_text(encoding="utf-8")) if dates_path.exists() else {}
+        dates = {name: date for name, date in dates.items() if name in files}
         for name in sorted(files):
             path = media_dir / name
             # Ignore untracked sidecars left by interrupted transactions.
-            if f"{folder}/{name}.json" not in tracked and f"{folder}/{name}.json" not in staged:
-                date = post_date(path, use_sidecar=False)
-            else:
+            if f"{folder}/{name}.json" in tracked or f"{folder}/{name}.json" in staged:
                 date = post_date(path)
+            else:
+                date = dates.get(name) or post_date(path, use_sidecar=False)
             if date:
                 dates[name] = date
             if not self.image and (key := key_for(str(path))):
                 keys[name] = key
-        for name, _, source, _ in pending:
-            if self.image:
-                keys[name] = source["sha256"][:32]
+        for name in published:
             if name not in keys:
                 raise ValueError(f"Cannot publish {name} without its instalaz_key")
         write_json(keys_path, keys)
-        write_json(media_dir / "dates.json", dates)
+        write_json(dates_path, dates)
         self.git("add", "--", *staged)
         if self.git("diff", "--cached", "--name-only", capture=True):
             self.git("commit", "-m", "Publish verified Termux media and original post dates")
@@ -671,8 +716,10 @@ sha256sum {out}
         advertised = self.git("ls-remote", "--exit-code", "origin", f"refs/heads/{branch}", capture=True)
         if advertised.split()[0] != commit:
             raise RuntimeError("Asset origin moved during publishing. Rerun to reconcile remote files")
-        for _, _, _, render in pending:
+        for (_, _, _, render), name in zip(pending, published):
             render["published"] = commit
+            if self.image:
+                render["published_name"] = name
         self.save()
 
     def verify_dates(self):
@@ -710,7 +757,7 @@ sha256sum {out}
                 if not local.is_file() or digest(local) != render["sha256"]:
                     counts.record("failed", name, "verified local copy missing or changed")
                 else:
-                    pending[name] = (local.stat().st_size, render)
+                    pending[render.get("published_name", name)] = (local.stat().st_size, render)
         if not pending:
             return
         unassigned = [name for name, (_, render) in pending.items() if "verify_sample" not in render]

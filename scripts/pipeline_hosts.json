@@ -1,4 +1,5 @@
 {
+  "blockedSourceAccounts": ["wallpaper.aii", "aiartzen", "pubity"],
   "routes": {
     "sandy_dumps_here": {"images": "instimage"},
     "epicmemeoclock": {"reels": "memepageassets"}

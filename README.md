@@ -112,9 +112,14 @@ and the Termux wallpaper renderer. Set up image publishing credentials and
 the preset's image host in `scripts/pipeline_hosts.json`.
 
 ```powershell
-python -X utf8 scripts/pipeline.py --accounts aiartzen --media images --count 3 --preset sandy_dumps_here
+python -X utf8 scripts/pipeline.py --accounts skysparxx --media images --count 3 --preset sandy_dumps_here
 python -X utf8 scripts/pipeline.py --backfill-dates
 ```
+
+Image publishing assigns consecutive `img (N).jpg` names. The image host keeps
+the highest assigned number in `image-sequence.json` so deleting an image does
+not free its number. Set `blockedSourceAccounts` in
+`scripts/pipeline_hosts.json` to reject Instagram sources at publish time.
 
 The backfill regenerates and verifies the sidecars on every configured host.
 `dates.json` maps each filename with a known original post date to an ISO 8601
