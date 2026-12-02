@@ -383,7 +383,7 @@ def _source_background(video_path):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             shot = os.path.join(tmp, "bg.png")
-            subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            subprocess.run([_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
                             "-ss", "1", "-i", video_path, "-frames:v", "1", "-y", shot],
                            check=True)
             with Image.open(shot) as frame:
@@ -559,70 +559,100 @@ def _content_bbox(video_path, background):
     return sx0, sy0, sx1 - sx0, sy1 - sy0
 
 
-def _source_framing(video_path):
+def _occupied_runs(occupied):
+    edges = np.diff(np.r_[False, occupied, False].astype(int))
+    return list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
+
+
+def _has_account_header(ink, text_runs):
+    """Require a round avatar, two short label lines, and a gap to the joke."""
+    if len(text_runs) < 2:
+        return False
+    start, end = text_runs[0]
+    height = end - start
+    width = ink.shape[1]
+    if not width * .06 <= height <= width * .18 or text_runs[1][0] - end < height * .18:
+        return False
+    strip = ink[start:end]
+    columns = _occupied_runs(strip.any(axis=0))
+    left, right = columns[0]
+    if left > width * .25 or not .8 <= (right - left) / height <= 1.25:
+        return False
+    occupancy = strip[:, left:right].mean(axis=1)
+    edge = max(1, height // 8)
+    middle = occupancy[height//4:3*height//4].mean()
+    if middle < .55 or max(occupancy[:edge].mean(), occupancy[-edge:].mean()) > middle * .8:
+        return False
+    # Limit the label search to the left half so a separate badge on the
+    # right doesn't obscure the two lines. The crop removes the full row.
+    label = strip[:, right: min(width, right + round(height * 3))]
+    lines = _occupied_runs(label.any(axis=1))
+    return (len(lines) == 2
+            and all(height * .14 <= b-a <= height * .48 for a, b in lines)
+            and label.mean() < .45)
+
+
+def _source_framing(video_path, background):
     stat = os.stat(video_path)
-    return _measure_source_framing(video_path, stat.st_size, stat.st_mtime_ns)
+    return _measure_source_framing(video_path, stat.st_size, stat.st_mtime_ns, tuple(background))
 
 
 @lru_cache(maxsize=128)
-def _measure_source_framing(video_path, file_size, modified_ns):
-    """Measure embedded black canvas separately from caption and moving picture.
-
-    Sample real source frames once per export, before scaling. A full-frame or
-    ambiguous source stays intact; only a clear, wide picture between black
-    outer bands is split. Temporal union keeps dark shots from shrinking it.
-    """
+def _measure_source_framing(video_path, file_size, modified_ns, background):
+    """Locate a static caption above a wide picture on a flat card."""
     info = _source_video_info(video_path)
     sw, sh = info["size"]
-    sample_w = min(360, sw)
-    sample_h = round(sh * sample_w / sw) // 2 * 2
-    rows = []
+    sample_w = min(320, sw)
+    sample_h = max(2, round(sh * sample_w / sw / 2) * 2)
+    frames = []
     for fraction in (.1, .5, .9):
         result = subprocess.run([
             _ffmpeg_exe(), "-v", "error", "-ss", str(info["duration"] * fraction),
             "-threads", "1", "-i", video_path, "-frames:v", "1", "-vf",
-            f"scale={sample_w}:{sample_h},format=gray", "-threads", "1",
+            f"scale={sample_w}:{sample_h},format=rgb24", "-threads", "1",
             "-f", "rawvideo", "pipe:1"], capture_output=True, check=True)
-        if len(result.stdout) != sample_w * sample_h:
+        if len(result.stdout) != sample_w * sample_h * 3:
             return None
-        gray = np.frombuffer(result.stdout, np.uint8).reshape(sample_h, sample_w)
-        rows.append((gray > 32).mean(axis=1))
-    activity = np.max(rows, axis=0)
-    dense = activity > .55
-    # Bridge short dark regions inside the footage, never the outer canvas.
-    indices = np.flatnonzero(dense)
-    if not len(indices):
+        frames.append(np.frombuffer(result.stdout, np.uint8).reshape(sample_h, sample_w, 3))
+    frames = np.array(frames, dtype=np.int16)
+    ink = (np.abs(frames - background).max(axis=3) > 26).any(axis=0)
+    motion = (np.ptp(frames, axis=0).max(axis=2) > 32).mean(axis=1)
+    islands = _occupied_runs(ink.any(axis=1))
+    # A blank separator must precede the picture. A dense region with no
+    # reliable separator could contain caption pixels, so leave it upright.
+    for top, end in islands:
+        if end-top >= sample_h * .15 and (ink[top:end].mean(axis=1) > .4).mean() > .5:
+            break
+    else:
         return None
-    for left, right in zip(indices[:-1], indices[1:]):
-        if right - left <= round(sample_h * .04):
-            dense[left:right] = True
-    edges = np.diff(np.r_[False, dense, False].astype(int))
-    runs = list(zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)))
-    top, bottom = max(runs, key=lambda pair: pair[1] - pair[0])
-    if bottom-top < sample_h*.15 or top < sample_h*.02 or bottom > sample_h*.98:
+    text_runs = [(a, b) for a, b in islands if b <= top]
+    if not text_runs or top-text_runs[-1][1] < 3 or motion[:top].max() > .08:
         return None
-    # Require truly black bottom canvas, not merely a dark part of a scene.
-    if np.mean(activity[bottom+2:] > .02) > .05:
-        return None
-    ink = np.flatnonzero(activity[:top] > .015)
-    caption_top = max(0, int(ink[0])-4) if len(ink) else top
-    caption_bottom = min(top, int(ink[-1])+5) if len(ink) else top
-    if len(ink) and caption_bottom == top:
-        # A caption can straddle the picture boundary. Keep that entire line
-        # at caption scale rather than changing its size halfway through it.
-        text_rows = activity[:top] > .015
-        transitions = np.diff(np.r_[False, text_rows, False].astype(int))
-        starts = np.flatnonzero(transitions == 1)
-        ends = np.flatnonzero(transitions == -1)
-        complete = [end-start for start, end in zip(starts, ends) if end < top]
-        line_height = max(complete, default=round(sample_h*.03))
-        top = min(bottom-2, top + line_height + 4)
-        caption_bottom = top
-    def source_y(y):
-        return round(y * sh / sample_h / 2) * 2
-    return {"top": source_y(top), "bottom": source_y(bottom),
-            "caption_top": source_y(caption_top),
-            "caption_bottom": source_y(caption_bottom)}
+
+    removed_header = _has_account_header(ink, text_runs)
+    first_ink = text_runs[int(removed_header)][0]
+    if removed_header:
+        # Right-hand badges can extend below the avatar. Only remove the
+        # first band when the full width has a blank gap before the joke.
+        first_ink = max(first_ink, text_runs[0][1] + 2)
+    columns = np.flatnonzero(ink[first_ink:].any(axis=0))
+    x0, x1 = max(0, columns[0]-2), min(sample_w, columns[-1]+3)
+
+    def source_floor(value, sample, actual):
+        return int(value * actual / sample / 2) * 2
+
+    def source_ceil(value, sample, actual):
+        return min(actual, source_floor(value, sample, actual) + 2)
+
+    left = source_floor(x0, sample_w, sw)
+    return {
+        "left": left,
+        "width": source_ceil(x1, sample_w, sw) - left,
+        "caption_top": source_floor(first_ink-2 if first_ink >= 2 else 0, sample_h, sh),
+        "top": source_floor(top, sample_h, sh),
+        "bottom": source_ceil(min(sample_h, islands[-1][1]+1), sample_h, sh),
+        "removed_header": removed_header,
+    }
 
 
 def _composite_video_watermark(panel, cfg, frame_size, footage_rect, panel_y):
@@ -713,34 +743,39 @@ def _branding_filter(video_path, cfg, caption, profile_cfg, mask_top, mask_bot, 
             source_filters.append(crops[edge])
         else:
             source_filters.append(f"drawbox=x=iw*{x}:y=ih*{y}:w=iw*{rw}:h=ih*{rh}:color=black:t=fill")
-    # Cut the clip's own blank margins so the content can run full width.
-    trim = _content_bbox(video_path, cfg["bg_color"]) if cfg.get("auto_background") else None
-    if trim:
-        tx, ty, tw, th = trim
-        source_filters.append(f"crop={tw}:{th}:{tx}:{ty}")
-    if cfg.get("hflip", True):
-        source_filters.append("hflip")
+    # A configured edge crop changes the source coordinates. Without a
+    # reliable split, keep the source upright to protect any embedded text.
+    framing = None
+    if not (policy.get("enabled") and policy.get("mode") == "crop"):
+        background = cfg["bg_color"] if cfg.get("auto_background") else _source_background(video_path)
+        framing = _source_framing(video_path, background)
+    if not framing and cfg.get("auto_background"):
+        trim = _content_bbox(video_path, cfg["bg_color"])
+        if trim:
+            tx, ty, tw, th = trim
+            source_filters.append(f"crop={tw}:{th}:{tx}:{ty}")
     source_filters.append("setsar=1")
     graph = ["[0:v]" + ",".join(source_filters) + "[source]"]
     zoom = max(1., float(cfg.get("zoom_factor", 1) or 1))
-    framing = None if (trim or policy.get("enabled", False)) else _source_framing(video_path)
     caption_h = 0
+    base_label = "source"
     if framing:
-        ct, cb = framing["caption_top"], framing["caption_bottom"]
-        sw = _source_video_info(video_path)["size"][0]
-        caption_h = round((cb-ct) * w / sw / 2) * 2
-        if caption_h >= area_h-2:
-            raise ValueError("Embedded caption leaves no room for footage")
-        if caption_h:
-            graph += ["[source]split[caption_src][picture_src]",
-                      f"[caption_src]crop=iw:{cb-ct}:0:{ct},scale={w}:{caption_h}:flags=lanczos[caption]"]
-            source_label = "picture_src"
-        else:
-            source_label = "source"
-        graph.append(f"[{source_label}]crop=iw:{framing['bottom']-framing['top']}:0:{framing['top']}[picture]")
+        ct, top, bottom = (framing[key] for key in ("caption_top", "top", "bottom"))
+        sx, sw = framing["left"], framing["width"]
+        # Scale the caption and footage by the same factor, including when
+        # the footage is tall enough that the fit is constrained by height.
+        scale = min(w / sw, area_h / (bottom-ct))
+        caption_h = max(2, min(area_h-2, round((top-ct) * scale / 2) * 2))
+        caption_w = max(2, int(sw * scale / 2) * 2)
+        flip = ",hflip" if cfg.get("hflip", True) else ""
+        graph += [
+            "[source]split[caption_src][picture_src]",
+            f"[caption_src]crop={sw}:{top-ct}:{sx}:{ct},"
+            f"scale={caption_w}:{caption_h}:flags=lanczos,"
+            f"pad={w}:{caption_h}:(ow-iw)/2:0:color={pad_colour}[caption]",
+            f"[picture_src]crop={sw}:{bottom-top}:{sx}:{top}{flip}[picture]",
+        ]
         base_label = "picture"
-    else:
-        base_label = "source"
     picture_h = area_h-caption_h
     zw, zh = int(w*zoom)//2*2, int(picture_h*zoom)//2*2
     # Fit the whole picture inside the area, never fill-and-crop. The gaps above
